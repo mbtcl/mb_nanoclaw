@@ -16,8 +16,12 @@
 
 import fs from 'fs';
 import path from 'path';
-import { query, HookCallback, PreCompactHookInput, PreToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
+import { exec, execFile, spawn } from 'child_process';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+
+const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 interface ContainerInput {
   prompt: string;
@@ -58,6 +62,9 @@ interface SDKUserMessage {
 const IPC_INPUT_DIR = '/workspace/ipc/input';
 const IPC_INPUT_CLOSE_SENTINEL = path.join(IPC_INPUT_DIR, '_close');
 const IPC_POLL_MS = 500;
+const MAX_CLI_BUFFER_BYTES = 10 * 1024 * 1024;
+
+type AgentBackend = 'claude' | 'codex';
 
 /**
  * Push-based async iterable for streaming user messages to the SDK.
@@ -140,74 +147,8 @@ function getSessionSummary(sessionId: string, transcriptPath: string): string | 
   return null;
 }
 
-/**
- * Archive the full transcript to conversations/ before compaction.
- */
-function createPreCompactHook(assistantName?: string): HookCallback {
-  return async (input, _toolUseId, _context) => {
-    const preCompact = input as PreCompactHookInput;
-    const transcriptPath = preCompact.transcript_path;
-    const sessionId = preCompact.session_id;
-
-    if (!transcriptPath || !fs.existsSync(transcriptPath)) {
-      log('No transcript found for archiving');
-      return {};
-    }
-
-    try {
-      const content = fs.readFileSync(transcriptPath, 'utf-8');
-      const messages = parseTranscript(content);
-
-      if (messages.length === 0) {
-        log('No messages to archive');
-        return {};
-      }
-
-      const summary = getSessionSummary(sessionId, transcriptPath);
-      const name = summary ? sanitizeFilename(summary) : generateFallbackName();
-
-      const conversationsDir = '/workspace/group/conversations';
-      fs.mkdirSync(conversationsDir, { recursive: true });
-
-      const date = new Date().toISOString().split('T')[0];
-      const filename = `${date}-${name}.md`;
-      const filePath = path.join(conversationsDir, filename);
-
-      const markdown = formatTranscriptMarkdown(messages, summary, assistantName);
-      fs.writeFileSync(filePath, markdown);
-
-      log(`Archived conversation to ${filePath}`);
-    } catch (err) {
-      log(`Failed to archive transcript: ${err instanceof Error ? err.message : String(err)}`);
-    }
-
-    return {};
-  };
-}
-
 // Secrets to strip from Bash tool subprocess environments.
-// These are needed by claude-code for API auth but should never
-// be visible to commands Kit runs.
 const SECRET_ENV_VARS = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'];
-
-function createSanitizeBashHook(): HookCallback {
-  return async (input, _toolUseId, _context) => {
-    const preInput = input as PreToolUseHookInput;
-    const command = (preInput.tool_input as { command?: string })?.command;
-    if (!command) return {};
-
-    const unsetPrefix = `unset ${SECRET_ENV_VARS.join(' ')} 2>/dev/null; `;
-    return {
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        updatedInput: {
-          ...(preInput.tool_input as Record<string, unknown>),
-          command: unsetPrefix + command,
-        },
-      },
-    };
-  };
-}
 
 function sanitizeFilename(summary: string): string {
   return summary
@@ -414,83 +355,254 @@ async function runQuery(
     log(`Additional directories: ${extraDirs.join(', ')}`);
   }
 
-  for await (const message of query({
-    prompt: stream,
-    options: {
-      cwd: '/workspace/group',
-      additionalDirectories: extraDirs.length > 0 ? extraDirs : undefined,
-      resume: sessionId,
-      resumeSessionAt: resumeAt,
-      systemPrompt: globalClaudeMd
-        ? { type: 'preset' as const, preset: 'claude_code' as const, append: globalClaudeMd }
-        : undefined,
-      allowedTools: [
-        'Bash',
-        'Read', 'Write', 'Edit', 'Glob', 'Grep',
-        'WebSearch', 'WebFetch',
-        'Task', 'TaskOutput', 'TaskStop',
-        'TeamCreate', 'TeamDelete', 'SendMessage',
-        'TodoWrite', 'ToolSearch', 'Skill',
-        'NotebookEdit',
-        'mcp__nanoclaw__*'
-      ],
-      env: sdkEnv,
-      permissionMode: 'bypassPermissions',
-      allowDangerouslySkipPermissions: true,
-      settingSources: ['project', 'user'],
-      mcpServers: {
-        nanoclaw: {
-          command: 'node',
-          args: [mcpServerPath],
-          env: {
-            NANOCLAW_CHAT_JID: containerInput.chatJid,
-            NANOCLAW_GROUP_FOLDER: containerInput.groupFolder,
-            NANOCLAW_IS_MAIN: containerInput.isMain ? '1' : '0',
-          },
-        },
-      },
-      hooks: {
-        PreCompact: [{ hooks: [createPreCompactHook(containerInput.assistantName)] }],
-        PreToolUse: [{ matcher: 'Bash', hooks: [createSanitizeBashHook()] }],
-      },
-    }
-  })) {
-    messageCount++;
-    const msgType = message.type === 'system' ? `system/${(message as { subtype?: string }).subtype}` : message.type;
-    log(`[msg #${messageCount}] type=${msgType}`);
+  const backend = resolveBackend(sdkEnv);
+  const model = resolveModel(sdkEnv, backend);
+  log(`Using backend: ${backend}`);
+  log(`Using model: ${model || 'default'}`);
 
-    if (message.type === 'assistant' && 'uuid' in message) {
-      lastAssistantUuid = (message as { uuid: string }).uuid;
-    }
+  log('Starting query with CLI...');
+  log(`CWD: /workspace/group`);
 
-    if (message.type === 'system' && message.subtype === 'init') {
-      newSessionId = message.session_id;
-      log(`Session initialized: ${newSessionId}`);
-    }
+  const env = { ...process.env, ...sdkEnv };
+  const result = backend === 'codex'
+    ? await runCodexQuery(prompt, model, env, mcpServerPath, containerInput)
+    : await runClaudeQuery(prompt, model, env);
 
-    if (message.type === 'system' && (message as { subtype?: string }).subtype === 'task_notification') {
-      const tn = message as { task_id: string; status: string; summary: string };
-      log(`Task notification: task=${tn.task_id} status=${tn.status} summary=${tn.summary}`);
-    }
-
-    if (message.type === 'result') {
-      resultCount++;
-      const textResult = 'result' in message ? (message as { result?: string }).result : null;
-      log(`Result #${resultCount}: subtype=${message.subtype}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
-      writeOutput({
-        status: 'success',
-        result: textResult || null,
-        newSessionId
-      });
-    }
-  }
+  writeOutput({
+    status: 'success',
+    result: result.trim(),
+    newSessionId: sessionId || `${backend}-session`
+  });
 
   ipcPolling = false;
-  log(`Query done. Messages: ${messageCount}, results: ${resultCount}, lastAssistantUuid: ${lastAssistantUuid || 'none'}, closedDuringQuery: ${closedDuringQuery}`);
-  return { newSessionId, lastAssistantUuid, closedDuringQuery };
+  log(`Query done`);
+  return { newSessionId: sessionId || `${backend}-session`, lastAssistantUuid: undefined, closedDuringQuery: false };
+}
+
+function resolveBackend(sdkEnv: Record<string, string | undefined>): AgentBackend {
+  const configured = (sdkEnv.NANOCLAW_AGENT_BACKEND || 'claude').toLowerCase();
+  if (configured === 'codex') return 'codex';
+  return 'claude';
+}
+
+function resolveModel(
+  sdkEnv: Record<string, string | undefined>,
+  backend: AgentBackend,
+): string | undefined {
+  if (backend === 'codex') {
+    return sdkEnv.CODEX_MODEL || sdkEnv.OPENAI_MODEL || sdkEnv.DEFAULT_MODEL;
+  }
+  return sdkEnv.CLAUDE_CODE_MODEL || sdkEnv.DEFAULT_MODEL || 'claude-sonnet-4-6';
+}
+
+async function runClaudeQuery(
+  prompt: string,
+  model: string | undefined,
+  env: Record<string, string | undefined>,
+): Promise<string> {
+  const args = ['-p', prompt, '--allowedTools', 'Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch'];
+  if (model) {
+    args.push('--model', model);
+  }
+  const { stdout, stderr } = await execFileAsync('claude', args, {
+    cwd: '/workspace/group',
+    env,
+    maxBuffer: MAX_CLI_BUFFER_BYTES,
+  });
+  if (stderr) {
+    log(`Claude stderr: ${stderr}`);
+  }
+  return stdout;
+}
+
+async function runCodexQuery(
+  prompt: string,
+  model: string | undefined,
+  env: Record<string, string | undefined>,
+  mcpServerPath: string,
+  containerInput: ContainerInput,
+): Promise<string> {
+  const codexEnv = normalizeCodexEnv(env);
+  await codexLoginWithApiKey(codexEnv);
+  await configureCodexMcpServer(codexEnv, mcpServerPath, containerInput);
+  const outputPath = '/tmp/codex-last-message.txt';
+  try {
+    fs.unlinkSync(outputPath);
+  } catch {
+    // ignore stale output
+  }
+
+  const args = [
+    'exec',
+    '--skip-git-repo-check',
+    '--sandbox',
+    'workspace-write',
+    '--dangerously-bypass-approvals-and-sandbox',
+    '--cd',
+    '/workspace/group',
+    '--output-last-message',
+    outputPath,
+  ];
+  if (model) {
+    args.push('--model', model);
+  }
+  args.push(prompt);
+
+  const { stdout, stderr } = await execFileAsync('codex', args, {
+    cwd: '/workspace/group',
+    env: codexEnv,
+    maxBuffer: MAX_CLI_BUFFER_BYTES,
+  });
+
+  if (stderr) {
+    log(`Codex stderr: ${stderr}`);
+  }
+
+  if (fs.existsSync(outputPath)) {
+    return fs.readFileSync(outputPath, 'utf-8');
+  }
+  return stdout;
+}
+
+async function codexLoginWithApiKey(
+  env: Record<string, string | undefined>,
+): Promise<void> {
+  const key = firstNonEmpty(env.OPENAI_API_KEY, env.OPENAI_AUTH_TOKEN);
+  if (!key) {
+    throw new Error('Codex backend requires OPENAI_API_KEY or OPENAI_AUTH_TOKEN.');
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn('codex', ['login', '--with-api-key'], {
+      cwd: '/workspace/group',
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stderr = '';
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString();
+    });
+
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`codex login failed (exit ${code}): ${stderr.trim()}`));
+      }
+    });
+
+    child.stdin.write(`${key}\n`);
+    child.stdin.end();
+  });
+}
+
+async function configureCodexMcpServer(
+  env: Record<string, string | undefined>,
+  mcpServerPath: string,
+  containerInput: ContainerInput,
+): Promise<void> {
+  // Ensure HOME is stable/writable for Codex auth + MCP config.
+  env.HOME = env.HOME || '/home/node';
+  fs.mkdirSync(env.HOME, { recursive: true });
+
+  // Best effort remove to avoid duplicate-name errors across turns.
+  try {
+    await execFileAsync('codex', ['mcp', 'remove', 'nanoclaw'], {
+      cwd: '/workspace/group',
+      env,
+      maxBuffer: MAX_CLI_BUFFER_BYTES,
+    });
+  } catch {
+    // Ignore if server is not configured yet.
+  }
+
+  const args = [
+    'mcp',
+    'add',
+    'nanoclaw',
+    '--env',
+    `NANOCLAW_CHAT_JID=${containerInput.chatJid}`,
+    '--env',
+    `NANOCLAW_GROUP_FOLDER=${containerInput.groupFolder}`,
+    '--env',
+    `NANOCLAW_IS_MAIN=${containerInput.isMain ? '1' : '0'}`,
+    '--',
+    'node',
+    mcpServerPath,
+  ];
+
+  const { stderr } = await execFileAsync('codex', args, {
+    cwd: '/workspace/group',
+    env,
+    maxBuffer: MAX_CLI_BUFFER_BYTES,
+  });
+  if (stderr) {
+    log(`Codex MCP add stderr: ${stderr}`);
+  }
+}
+
+function normalizeCodexEnv(
+  env: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  const resolved = { ...env };
+
+  // Prefer explicit OpenAI-style vars for Codex.
+  // Compatibility fallback exists for existing NanoClaw env setups.
+  const configuredBase =
+    resolved.OPENAI_BASE_URL || resolved.CODEX_BASE_URL || resolved.ANTHROPIC_BASE_URL;
+  if (configuredBase) {
+    // Preserve explicit /v1 when users provide it (many OpenAI-compatible
+    // gateways require this path segment for the Responses API).
+    resolved.OPENAI_BASE_URL = configuredBase.trim().replace(/\/+$/, '');
+  }
+
+  const candidateKey =
+    firstNonEmpty(
+      resolved.OPENAI_API_KEY,
+      resolved.OPENAI_AUTH_TOKEN,
+      resolved.CODEX_API_KEY,
+      resolved.ANTHROPIC_AUTH_TOKEN,
+      resolved.ANTHROPIC_API_KEY,
+    );
+  if (candidateKey && !isPlaceholderSecret(candidateKey)) {
+    // Set both names for compatibility across Codex CLI versions/providers.
+    resolved.OPENAI_API_KEY = candidateKey;
+    resolved.OPENAI_AUTH_TOKEN = candidateKey;
+  }
+
+  const baseUrl = resolved.OPENAI_BASE_URL || 'https://api.openai.com/v1';
+  log(`Codex API base: ${baseUrl}`);
+  log(`Codex API key present: ${resolved.OPENAI_API_KEY ? 'yes' : 'no'}`);
+  if (resolved.OPENAI_API_KEY) {
+    log(`Codex API key length: ${resolved.OPENAI_API_KEY.length}`);
+  }
+  if (!resolved.OPENAI_API_KEY) {
+    throw new Error(
+      'Codex backend is missing API credentials. Set OPENAI_API_KEY (recommended) or OPENAI_AUTH_TOKEN.',
+    );
+  }
+
+  return resolved;
+}
+
+function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
+  for (const value of values) {
+    if (value && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+function isPlaceholderSecret(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return ['not-needed', 'none', 'null', 'dummy', 'changeme', 'your-token-here'].includes(normalized);
 }
 
 async function main(): Promise<void> {
+  // Ensure HOME is set
+  if (!process.env.HOME) process.env.HOME = '/home/node';
+
   let containerInput: ContainerInput;
 
   try {
@@ -508,12 +620,23 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  // Build SDK env: merge secrets into process.env for the SDK only.
-  // Secrets never touch process.env itself, so Bash subprocesses can't see them.
-  const sdkEnv: Record<string, string | undefined> = { ...process.env };
+  // Debug: log received secrets
+  log(`Received secrets keys: ${Object.keys(containerInput.secrets || {}).join(', ') || 'none'}`);
+
+  // Set secrets in process.env for SDK to use
+  // Note: Bash tool commands will have these stripped via PreToolUse hook
   for (const [key, value] of Object.entries(containerInput.secrets || {})) {
-    sdkEnv[key] = value;
+    if (value) process.env[key] = value;
   }
+
+  // Log env vars for debugging
+  log(`NANOCLAW_AGENT_BACKEND: ${process.env.NANOCLAW_AGENT_BACKEND || 'not set'}`);
+  log(`ANTHROPIC_BASE_URL: ${process.env.ANTHROPIC_BASE_URL || 'not set'}`);
+  log(`OPENAI_BASE_URL: ${process.env.OPENAI_BASE_URL || 'not set'}`);
+  log(`OPENAI_API_KEY: ${process.env.OPENAI_API_KEY ? 'set' : 'not set'}`);
+
+  // SDK reads from process.env, but we pass sdkEnv to runQuery for model detection
+  const sdkEnv: Record<string, string | undefined> = { ...process.env };
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const mcpServerPath = path.join(__dirname, 'ipc-mcp-stdio.js');

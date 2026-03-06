@@ -1,5 +1,5 @@
 # NanoClaw Agent Container
-# Runs Claude Agent SDK in isolated Linux VM with browser automation
+# Runs NanoClaw agent backends (Claude/Codex) in isolated Linux VM with browser automation
 
 FROM node:22-slim
 
@@ -30,8 +30,12 @@ RUN apt-get update && apt-get install -y \
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
 
-# Install agent-browser and claude-code globally
-RUN npm install -g agent-browser @anthropic-ai/claude-code
+# Install agent CLIs globally
+# - @anthropic-ai/claude-code: default backend
+# - @openai/codex: optional Codex backend (NANOCLAW_AGENT_BACKEND=codex)
+RUN npm install -g agent-browser @anthropic-ai/claude-code @openai/codex \
+    && claude --version \
+    && codex --version
 
 # Create app directory
 WORKDIR /app
@@ -54,7 +58,7 @@ RUN mkdir -p /workspace/group /workspace/global /workspace/extra /workspace/ipc/
 # Create entrypoint script
 # Secrets are passed via stdin JSON — temp file is deleted immediately after Node reads it
 # Follow-up messages arrive via IPC files in /workspace/ipc/input/
-RUN printf '#!/bin/bash\nset -e\ncd /app && npx tsc --outDir /tmp/dist 2>&1 >&2\nln -s /app/node_modules /tmp/dist/node_modules\nchmod -R a-w /tmp/dist\ncat > /tmp/input.json\nnode /tmp/dist/index.js < /tmp/input.json\n' > /app/entrypoint.sh && chmod +x /app/entrypoint.sh
+RUN printf '#!/bin/bash\nset -e\n# Try to compile from mounted source, fallback to pre-built\nif [ -f /app/src/index.ts ]; then\n  cd /app && (npx tsc --outDir /tmp/dist 2>/dev/null || cp -r /app/dist /tmp/dist) || true\nelse\n  cp -r /app/dist /tmp/dist\nfi\nln -sf /app/node_modules /tmp/dist/node_modules 2>/dev/null || true\nchmod -R a-w /tmp/dist 2>/dev/null || true\ncat > /tmp/input.json\nnode /tmp/dist/index.js < /tmp/input.json\n' > /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
 # Set ownership to node user (non-root) for writable directories
 RUN chown -R node:node /workspace && chmod 777 /home/node

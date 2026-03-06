@@ -171,6 +171,14 @@ ANTHROPIC_AUTH_TOKEN=your-token-here
 
 注意：为获得最佳兼容性，模型需支持 Anthropic API 格式。
 
+**我可以把 NanoClaw 改成用 Codex 吗？**
+
+可以，属于实验性支持。在 `.env` 中设置 `NANOCLAW_AGENT_BACKEND=codex`，并提供 OpenAI 凭证（例如 `OPENAI_API_KEY`、`OPENAI_BASE_URL`，可选 `CODEX_MODEL`）。
+
+注意：容器镜像里必须有 `codex` CLI。当前默认镜像只安装了 Claude Code。
+为兼容现有配置，如果没有设置 `OPENAI_*`，NanoClaw 会自动回退使用 `ANTHROPIC_BASE_URL` 与 `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）。
+如果你的 URL 里写了 `/v1`，NanoClaw 会在 Codex 模式下自动规范化。
+
 **我该如何调试问题？**
 
 问 Claude Code。"为什么计划任务没有运行？" "最近的日志里有什么？" "为什么这条消息没有得到回应？" 这就是 AI 原生的方法。

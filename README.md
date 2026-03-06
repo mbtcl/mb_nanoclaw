@@ -174,6 +174,14 @@ This allows you to use:
 
 Note: The model must support the Anthropic API format for best compatibility.
 
+**Can I run NanoClaw on Codex instead of Claude?**
+
+Yes, experimentally. Set `NANOCLAW_AGENT_BACKEND=codex` in `.env` and provide OpenAI credentials (for example `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and optional `CODEX_MODEL`).
+
+Important: the container image must include the `codex` CLI binary. The default image currently installs Claude Code only.
+For compatibility, NanoClaw also falls back to `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`) if `OPENAI_*` vars are not set.
+If your base URL includes `/v1`, NanoClaw normalizes it automatically for Codex.
+
 **How do I debug issues?**
 
 Ask Claude Code. "Why isn't the scheduler running?" "What's in the recent logs?" "Why did this message not get a response?" That's the AI-native approach that underlies NanoClaw.

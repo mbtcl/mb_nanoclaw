@@ -161,6 +161,16 @@ function buildVolumeMounts(
     readonly: false,
   });
 
+  // Mount .claude.json config file (Claude Code looks for this in HOME)
+  const claudeJsonPath = path.join(groupSessionsDir, '.claude.json');
+  if (fs.existsSync(claudeJsonPath)) {
+    mounts.push({
+      hostPath: claudeJsonPath,
+      containerPath: '/home/node/.claude.json',
+      readonly: false,
+    });
+  }
+
   // Per-group IPC namespace: each group gets its own IPC directory
   // This prevents cross-group privilege escalation via IPC
   const groupIpcDir = resolveGroupIpcPath(group.folder);
@@ -216,10 +226,20 @@ function buildVolumeMounts(
  */
 function readSecrets(): Record<string, string> {
   return readEnvFile([
+    'NANOCLAW_AGENT_BACKEND',
+    'CODEX_API_KEY',
+    'CODEX_BASE_URL',
+    'CODEX_MODEL',
+    'OPENAI_MODEL',
+    'OPENAI_API_KEY',
+    'OPENAI_AUTH_TOKEN',
+    'OPENAI_BASE_URL',
     'CLAUDE_CODE_OAUTH_TOKEN',
     'ANTHROPIC_API_KEY',
     'ANTHROPIC_BASE_URL',
     'ANTHROPIC_AUTH_TOKEN',
+    'DEFAULT_MODEL',
+    'CLAUDE_CODE_MODEL',
   ]);
 }
 
@@ -311,6 +331,7 @@ export async function runContainerAgent(
 
     // Pass secrets via stdin (never written to disk or mounted as files)
     input.secrets = readSecrets();
+    logger.debug({ secretsKeys: Object.keys(input.secrets || {}) }, 'Passing secrets to container');
     container.stdin.write(JSON.stringify(input));
     container.stdin.end();
     // Remove secrets from input so they don't appear in logs
